@@ -3843,6 +3843,229 @@ class TranslationTests(unittest.TestCase):
             },
         )
 
+    def test_parallel_live_runs_independent_scenes_concurrently_while_preserving_delivered_order(
+        self,
+    ):
+        import threading
+
+        from dazedtl.translation import runner as runner_module
+        from util.prompt_pair import delivered_block
+
+        sources = {
+            "scenario/a:1": "森へ行きましょう。",
+            "scenario/a:2": "道が見えてきました。",
+            "scenario/b:1": "村へ戻りましょう。",
+            "scenario/b:2": "宿はもう近いです。",
+        }
+        english = {
+            "scenario/a:1": "Let us go to the forest.",
+            "scenario/a:2": "The path has come into view.",
+            "scenario/b:1": "Let us return to the village.",
+            "scenario/b:2": "The inn is close now.",
+        }
+        rows = [
+            logical_request({"id": key, "sources": {key: sources[key]}}, {"user": ""})
+            for key in ("scenario/a:1", "scenario/a:2", "scenario/b:1", "scenario/b:2")
+        ]
+        for row in rows:
+            row["params"] = {
+                "model": "fixture",
+                "messages": [
+                    {"role": "user", "content": "source context"},
+                    {"role": "user", "content": json.dumps(row["sources"])},
+                ],
+            }
+        plan = {
+            "version": 1,
+            "kind": "translation",
+            "source": str(self.game),
+            "complete": True,
+            "requests": rows,
+            "configuration": {"mode": "live", "model": "fixture"},
+            "batch_limits": [50, 100000],
+            "delivered": organize.DELIVERED,
+            "preceding": {
+                "scenario/a:2": ["scenario/a:1"],
+                "scenario/b:1": ["scenario/a:2"],
+                "scenario/b:2": ["scenario/b:1"],
+            },
+        }
+        job = self.store.create("project", plan, {"cost": 1})
+        self.store.authorize(job)
+
+        roots_barrier = threading.Barrier(2, timeout=2.0)
+        lock = threading.Lock()
+        sent = {}
+        sessions = {}
+        closed = []
+        counter = [0]
+
+        class SessionProvider:
+            def __init__(self, session_id):
+                self.session_id = session_id
+
+            def live(self, params):
+                asked = json.loads(params["messages"][-1]["content"])
+                key = next(iter(asked))
+                if key in {"scenario/a:1", "scenario/b:1"}:
+                    roots_barrier.wait()
+                with lock:
+                    sent[key] = deepcopy(params)
+                    sessions[key] = self.session_id
+                return {
+                    "text": json.dumps({key: english[key]}),
+                    "prompt_tokens": 5,
+                    "completion_tokens": 4,
+                }
+
+            def close(self):
+                closed.append(self.session_id)
+
+        def make_provider():
+            with lock:
+                counter[0] += 1
+                return SessionProvider(f"ses_{counter[0]}")
+
+        primary = make_provider()
+        Runner(
+            self.store,
+            job["id"],
+            primary,
+            lambda: None,
+            workers=2,
+            provider_factory=make_provider,
+        ).step()
+        current, _plan = self.store.load(job["id"])
+        self.assertEqual(current["status"], "complete")
+        self.assertEqual(
+            sent["scenario/a:2"]["messages"][1],
+            {"role": "user", "content": delivered_block([english["scenario/a:1"]])},
+        )
+        self.assertEqual(
+            sent["scenario/b:2"]["messages"][1],
+            {"role": "user", "content": delivered_block([english["scenario/b:1"]])},
+        )
+        self.assertNotEqual(sessions["scenario/a:1"], sessions["scenario/b:1"])
+        self.assertEqual(sessions["scenario/a:2"], sessions["scenario/a:1"])
+        self.assertEqual(sessions["scenario/b:2"], sessions["scenario/b:1"])
+        self.assertEqual(closed, ["ses_2"])
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(runner_module.LIVE_WORKERS_ENV, None)
+            self.assertEqual(
+                runner_module.live_workers({"endpoint": "http://localhost:1234/v1"}), 1
+            )
+            self.assertEqual(
+                runner_module.live_workers(
+                    {"endpoint": "https://opencode.ai/inference/go/openai/v1"}
+                ),
+                runner_module.DEFAULT_LIVE_WORKERS,
+            )
+        with patch.dict(os.environ, {runner_module.LIVE_WORKERS_ENV: "3"}):
+            self.assertEqual(
+                runner_module.live_workers({"endpoint": "http://localhost:1234/v1"}), 3
+            )
+
+    def test_parallel_live_retries_unbilled_429_and_preserves_inflight_on_fatal_error(
+        self,
+    ):
+        import threading
+
+        import httpx
+        import openai
+        from dazedtl.compatibility.translation import ProviderFailure
+        from dazedtl.translation import runner as runner_module
+
+        rate_limited = httpx.Response(
+            429,
+            headers={"Retry-After": "0.5"},
+            request=httpx.Request(
+                "POST", "https://opencode.ai/inference/go/openai/v1/chat/completions"
+            ),
+        )
+        rate_error = openai.APIStatusError(
+            "rate limited", response=rate_limited, body=None
+        )
+        attempts = [0]
+
+        class RateLimitedProvider:
+            def live(self, _params):
+                attempts[0] += 1
+                if attempts[0] == 1:
+                    raise ProviderFailure("live", rate_error) from rate_error
+                return {
+                    "text": '{"line":"Yes. ⟦P0⟧"}',
+                    "prompt_tokens": 5,
+                    "completion_tokens": 4,
+                }
+
+        job, _plan = self.run_record(requests=[request("retry429")])
+        with patch.object(runner_module.time, "sleep", lambda _s: None):
+            Runner(
+                self.store, job["id"], RateLimitedProvider(), lambda: None, workers=2
+            ).step()
+        current, _plan = self.store.load(job["id"])
+        self.assertEqual(current["status"], "complete")
+        self.assertEqual(attempts[0], 2)
+
+        rows = [
+            logical_request({"id": name, "sources": {"line": "はい。⟦P0⟧"}}, {"user": ""})
+            for name in ("r1", "r2", "r3")
+        ]
+        for row in rows:
+            row["params"] = {
+                "model": "fixture",
+                "messages": [{"role": "user", "content": row["id"]}],
+            }
+        job2 = self.store.create(
+            "project",
+            {
+                "version": 1,
+                "kind": "translation",
+                "source": str(self.game),
+                "complete": True,
+                "requests": rows,
+                "configuration": {"mode": "live", "model": "fixture"},
+                "batch_limits": [50, 100000],
+            },
+            {"cost": 1},
+        )
+        self.store.authorize(job2)
+        both_started = threading.Barrier(2, timeout=2.0)
+        r1_failed = threading.Event()
+        rejection = ValueError("Provider rejected the request")
+        rejection.status_code = 400
+        seen = []
+        seen_lock = threading.Lock()
+
+        class HalfFailingProvider:
+            def live(self, params):
+                name = params["messages"][0]["content"]
+                with seen_lock:
+                    seen.append(name)
+                if name == "r1":
+                    both_started.wait()
+                    r1_failed.set()
+                    raise rejection
+                if name == "r2":
+                    both_started.wait()
+                    r1_failed.wait(timeout=2.0)
+                    return {
+                        "text": '{"line":"Yes. ⟦P0⟧"}',
+                        "prompt_tokens": 5,
+                        "completion_tokens": 4,
+                    }
+                raise AssertionError(f"Should not dispatch {name} after fatal error")
+
+        Runner(
+            self.store, job2["id"], HalfFailingProvider(), lambda: None, workers=2
+        ).step()
+        current2, _plan2 = self.store.load(job2["id"])
+        self.assertEqual(current2["status"], "failed")
+        self.assertEqual(current2["states"]["r1"]["state"], "failed")
+        self.assertEqual(current2["states"]["r2"]["state"], "accepted")
+        self.assertEqual(current2["states"]["r3"]["state"], "pending")
+        self.assertCountEqual(seen, ["r1", "r2"])
+
 
 class ClarifyOnceTests(unittest.TestCase):
     def test_both_journals_clarify_a_request_once_and_record_it_before_sending(self):

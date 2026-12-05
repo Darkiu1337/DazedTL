@@ -1835,7 +1835,10 @@ class TranslationProvider:
             api_url=configuration["endpoint"],
             max_retries=0,
         )
-        extra: dict[str, Any] = {"timeout": 45, "max_retries": 0}
+        extra: dict[str, Any] = {
+            "timeout": 300 if configuration.get("mode") == "live" else 45,
+            "max_retries": 0,
+        }
         if configuration.get("organization") and self.provider != "anthropic":
             extra["organization"] = configuration["organization"]
         # A Gemini Batch's files move with this client's key
@@ -1959,6 +1962,14 @@ class TranslationProvider:
             client=self.client,
         )
         return results, {str(item[0]): str(item[1]) for item in errors}, usage
+
+    def close(self):
+        close = getattr(self.client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _wolf_documents(wolfdawn, root, workdir, names):

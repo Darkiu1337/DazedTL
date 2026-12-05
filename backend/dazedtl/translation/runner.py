@@ -1,12 +1,16 @@
 """Transport-independent acceptance, submission journaling, and safe resume."""
 
 import os
+import random
 import re
+import threading
 import time
+from collections import deque
 from contextlib import nullcontext
 from functools import partial
 
 from dazedtl.compatibility import transmission
+from dazedtl.settings.providers import local as is_local_endpoint
 from dazedtl.compatibility.batch_window import (
     CHUNK_POLICY,
     RUN_POLICY,
@@ -60,6 +64,74 @@ UNSAVED = "unsaved"
 # A chunk's message of why it must be reconciled (unconfirmed).
 UNRESOLVED = "unresolved"
 UNMATCHED = "Returned request IDs are incomplete or belong to another job. Attach the matching job before proceeding."
+# Default concurrent streams for cloud Live API runs, each with its own
+# provider client and gateway session (settings/providers gateway_headers) so
+# prompt caches stay warm while independent scenes translate in parallel.
+DEFAULT_LIVE_WORKERS = 5
+MAX_LIVE_WORKERS = 10
+LIVE_WORKERS_ENV = "DAZEDTL_LIVE_WORKERS"
+# Bounded retries for strictly unbilled HTTP 429 rate-limit refusals.
+RATE_LIMIT_RETRIES = 4
+RATE_LIMIT_BASE_DELAY = 2.0
+RATE_LIMIT_MAX_DELAY = 30.0
+# How often a parallel Live run revalidates game inputs on disk.
+VALIDATE_INTERVAL = 5.0
+
+
+class _StoppedBeforeSend(Exception):
+    """Raised when a run stops while waiting to retry an unbilled 429."""
+
+
+def live_workers(configuration):
+    """Number of concurrent Live request streams for *configuration*.
+
+    Honors ``DAZEDTL_LIVE_WORKERS`` (1..MAX_LIVE_WORKERS) when set; otherwise
+    defaults to 1 for local servers (which typically serialize on a single GPU)
+    and ``DEFAULT_LIVE_WORKERS`` for remote APIs.
+    """
+    override = os.environ.get(LIVE_WORKERS_ENV, "").strip()
+    if override:
+        try:
+            return max(1, min(MAX_LIVE_WORKERS, int(override)))
+        except ValueError:
+            pass
+    if is_local_endpoint((configuration or {}).get("endpoint", "")):
+        return 1
+    return DEFAULT_LIVE_WORKERS
+
+
+def _scene_scope(identity):
+    """File/scene prefix for structured unit IDs (e.g. ``scenario/01_ed:28``
+    or ``Map001/event3/page0/12``), or None for flat IDs."""
+    if ":" in identity:
+        return identity.rsplit(":", 1)[0]
+    if "/" in identity:
+        return identity.rsplit("/", 1)[0]
+    return None
+
+
+def _retry_after(error):
+    """Retry-After header in seconds from an SDK error, clamped, or None."""
+    seen = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for attr in ("response", "raw_response"):
+            response = getattr(current, attr, None)
+            headers = getattr(response, "headers", None)
+            if headers is None:
+                continue
+            value = headers.get("retry-after") if hasattr(headers, "get") else None
+            if value is None:
+                continue
+            try:
+                seconds = float(str(value).strip())
+            except ValueError:
+                continue
+            if seconds > 0:
+                return min(max(seconds, 0.5), 60.0)
+        current = current.__cause__
+    return None
 
 
 def unconfirmed(chunk):
@@ -153,15 +225,26 @@ class Changed(ValueError):
 
 class Runner:
     def __init__(
-        self, store, identity, provider, validate_current, checkpoint=lambda: None
+        self,
+        store,
+        identity,
+        provider,
+        validate_current,
+        checkpoint=lambda: None,
+        *,
+        workers=1,
+        provider_factory=None,
     ):
         self.store = store
         # A worker builds a runner for every poll; the record may have changed
         # since, the frozen plan cannot have.
         self.job, self.plan = store.load(identity, reuse=True)
         self.provider = provider
+        self.provider_factory = provider_factory
+        self.workers = max(1, int(workers or 1))
         self.validate_current = validate_current
         self.checkpoint = checkpoint
+        self._checkpoint_lock = threading.Lock()
         self.results = Results(self.plan["source"])
         self.folder = store.folder(identity)
         self.requests = {row["id"]: row for row in self.plan["requests"]}
@@ -250,7 +333,7 @@ class Runner:
             quoted, self.holders, self.job["states"], self.requests, self.results
         )
 
-    def accept(self, identity, response):
+    def accept(self, identity, response, *, checkpoint=True):
         request = self.requests[identity]
         write_json(self.response_path(identity), response)
         self.record_usage(identity, response)
@@ -291,7 +374,17 @@ class Runner:
             or time.monotonic() - self.saved >= SAVE_INTERVAL
         ):
             self.save()
-        self.checkpoint()
+        if checkpoint:
+            self.checkpoint()
+
+    def _checkpoint_async(self):
+        """Runs checkpoint() without blocking sibling parallel workers."""
+        if not self._checkpoint_lock.acquire(blocking=False):
+            return
+        try:
+            self.checkpoint()
+        finally:
+            self._checkpoint_lock.release()
 
     def answer(self, sender, output=None, failing=None):
         """Saves sender's translations, output or else its saved result, for
@@ -465,26 +558,96 @@ class Runner:
                 for key in set().union(*receipts)
             }
 
-    def send_live(self, params, tries):
+    def send_live(self, params, tries, provider=None):
         """The provider's answer to one Live request, sent once, with each
         HTTP try it made added to *tries*, which say whether a failed request
         was billed (transmission.ended), as in a Guided run."""
         transmission.install()
+        sender = provider or self.provider
         with transmission.watching() as watched:
             try:
-                return self.received(self.provider.live(params))
+                return self.received(sender.live(params))
             finally:
                 tries.extend(watched)
+
+    def _send_live_checked(
+        self, provider, params, tries, *, wait_stop=None, on_rate_limit=None
+    ):
+        """Sends one Live request, retrying only strictly unbilled HTTP 429
+        rate-limit refusals with bounded backoff."""
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
+            attempt_tries = []
+            try:
+                response = self.send_live(params, attempt_tries, provider=provider)
+                tries.extend(attempt_tries)
+                return response
+            except Exception as exc:  # noqa: BLE001
+                status, outcome = transmission.ended(attempt_tries, exc)
+                if (
+                    status == transmission.RATE_LIMITED
+                    and outcome == "refused"
+                    and attempt < RATE_LIMIT_RETRIES
+                ):
+                    delay = _retry_after(exc) or min(
+                        RATE_LIMIT_MAX_DELAY,
+                        RATE_LIMIT_BASE_DELAY * (2**attempt)
+                        + random.uniform(0.0, 0.5),
+                    )
+                    if on_rate_limit is not None:
+                        on_rate_limit(delay)
+                    deadline = time.monotonic() + delay
+                    while True:
+                        if wait_stop is not None and wait_stop():
+                            raise _StoppedBeforeSend from None
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        time.sleep(min(0.2, left))
+                    continue
+                tries.extend(attempt_tries)
+                raise
+
+    def _live_error(self, tries, exc):
+        """State, user-facing message, and refused-effort text for a failed or
+        uncertain Live call."""
+        status, outcome = transmission.ended(tries, exc)
+        certain = outcome != "maybe"
+        effort = certain and self.refused_effort([exc.__cause__ or exc])
+        state = "failed" if certain else "uncertain"
+        message = (
+            effort
+            or (
+                "The provider could not be reached."
+                if outcome == "unreached"
+                else (
+                    "Provider rejected the request"
+                    if outcome == "refused"
+                    else "The provider failed the request"
+                )
+                + " (HTTP "
+                + str(status)
+                + ")."
+            )
+            if certain
+            else "The request outcome is uncertain. It will not be sent again automatically."
+        )
+        return state, message, effort
 
     def live(self):
         clarify = ClarifyOnce(
             self.plan["configuration"].get("refusalRetry"), JobRetries(self.job)
         )
-        for identity, request in self.requests.items():
-            state = self.job["states"][identity]["state"]
-            # A request asking another's payload waits for its answer.
-            if state != "pending" or identity in self.sender:
-                continue
+        pending = [
+            identity
+            for identity in self.requests
+            if self.job["states"][identity]["state"] == "pending"
+            and identity not in self.sender
+        ]
+        if self.workers > 1 and len(pending) > 1:
+            self._live_parallel(pending, clarify)
+            return
+        for identity in pending:
+            request = self.requests[identity]
             if self.store.stopped(self.job["id"]):
                 self.save("stopped", "Stopped at a saved request boundary.")
                 return
@@ -506,38 +669,25 @@ class Runner:
             self.first = False
             tries = []
             try:
-                response = self.send_live(params, tries)
+                response = self._send_live_checked(
+                    self.provider,
+                    params,
+                    tries,
+                    wait_stop=lambda: self.store.stopped(self.job["id"]),
+                )
+            except _StoppedBeforeSend:
+                self.job["states"][identity] = {"state": "pending", "message": ""}
+                self.save("stopped", "Stopped at a saved request boundary.")
+                return
             except Exception as exc:  # noqa: BLE001
                 # Only tries that prove it unbilled let it be sent again.
-                status, outcome = transmission.ended(tries, exc)
-                certain = outcome != "maybe"
-                effort = certain and self.refused_effort([exc.__cause__ or exc])
-                self.job["states"][identity] = {
-                    "state": "failed" if certain else "uncertain",
-                    "message": effort
-                    or (
-                        "The provider could not be reached."
-                        if outcome == "unreached"
-                        else (
-                            "Provider rejected the request"
-                            if outcome == "refused"
-                            else "The provider failed the request"
-                        )
-                        + " (HTTP "
-                        + str(status)
-                        + ")."
-                    )
-                    if certain
-                    else "The request outcome is uncertain. It will not be sent again automatically.",
-                }
+                state, message, effort = self._live_error(tries, exc)
+                self.job["states"][identity] = {"state": state, "message": message}
                 if effort:
                     # Every request of the run carries the same effort, so
                     # Resume would be refused alike (owed).
                     withdraw(self.job, effort, self.sender)
-                self.save(
-                    "failed" if certain else "uncertain",
-                    self.job["states"][identity]["message"],
-                )
+                self.save(state, message)
                 return
             self.accept(identity, response)
             if refused(response, self.sources(identity)) and clarify.allowed(identity):
@@ -554,7 +704,19 @@ class Runner:
                 self.save("running", self.job["states"][identity]["message"])
                 tries = []
                 try:
-                    response = self.send_live(params, tries)
+                    response = self._send_live_checked(
+                        self.provider,
+                        params,
+                        tries,
+                        wait_stop=lambda: self.store.stopped(self.job["id"]),
+                    )
+                except _StoppedBeforeSend:
+                    self.job["states"][identity] = {
+                        "state": "failed",
+                        "message": REFUSAL_MESSAGE,
+                    }
+                    self.save("stopped", "Stopped before the clarification retry.")
+                    return
                 except Exception as exc:  # noqa: BLE001
                     certain = transmission.ended(tries, exc)[1] != "maybe"
                     self.job["states"][identity] = {
@@ -567,6 +729,339 @@ class Runner:
                     )
                     return
                 self.accept(identity, response)
+        self.finish()
+
+    def _live_parallel(self, pending, clarify):
+        """Translates independent scenes/files concurrently while preserving
+        exact sequential order and delivered translations within every split
+        scene.
+
+        Each worker thread owns its own provider client (via ``provider_factory``)
+        and prefers newly unlocked dependents of the request it just finished so
+        gateway prompt caches (e.g. OpenCode ``x-opencode-session``) stay warm.
+        """
+        if self.store.stopped(self.job["id"]):
+            self.save("stopped", "Stopped at a saved request boundary.")
+            return
+        if not self.current():
+            return
+        if self.holders is None:
+            self.holders = holders(self.plan["requests"])
+        pending_set = set(pending)
+        deps = {identity: set() for identity in pending}
+        dependents = {identity: [] for identity in pending}
+        for identity in pending:
+            kinds = self.requests[identity].get("context", {}).get("line_kinds")
+            pure_ui = bool(kinds) and all(kind == "ui" for kind in kinds.values())
+            scope = _scene_scope(identity)
+            for unit in self.preceding.get(identity, ()):
+                holder = self.holders.get(unit)
+                if holder is None:
+                    continue
+                effective = self.sender.get(holder, holder)
+                if effective == identity or effective not in pending_set:
+                    continue
+                if pure_ui:
+                    continue
+                dep_scope = _scene_scope(effective)
+                if scope is not None and dep_scope is not None and scope != dep_scope:
+                    continue
+                if effective not in deps[identity]:
+                    deps[identity].add(effective)
+                    dependents[effective].append(identity)
+
+        ready = deque(identity for identity in pending if not deps[identity])
+        waiting = {identity for identity in pending if deps[identity]}
+        cond = threading.Condition()
+        in_flight = 0
+        halted = False
+        stop_reason = None
+        rate_limit_until = 0.0
+        last_validated = time.monotonic()
+        unhandled = []
+
+        def record_stop(status, message):
+            nonlocal halted, stop_reason
+            halted = True
+            if (
+                stop_reason is None
+                or status == "uncertain"
+                or (stop_reason[0] == "stopped" and status in {"failed", "uncertain"})
+            ):
+                stop_reason = (status, message)
+
+        def note_rate_limit(delay):
+            nonlocal rate_limit_until
+            until = time.monotonic() + delay
+            with cond:
+                if until > rate_limit_until:
+                    rate_limit_until = until
+
+        def is_halted():
+            if self.store.stopped(self.job["id"]):
+                return True
+            with cond:
+                return halted
+
+        def work(worker_index):
+            nonlocal in_flight, halted, stop_reason, last_validated
+            local_provider = self.provider if worker_index == 0 else None
+            created_provider = None
+            preferred = None
+            try:
+                while True:
+                    identity = None
+                    params = None
+                    with cond:
+                        while True:
+                            if halted:
+                                return
+                            if self.store.stopped(self.job["id"]):
+                                record_stop(
+                                    "stopped", "Stopped at a saved request boundary."
+                                )
+                                cond.notify_all()
+                                return
+                            wait = rate_limit_until - time.monotonic()
+                            if wait > 0:
+                                cond.wait(timeout=min(wait, 0.2))
+                                continue
+                            if preferred is not None:
+                                identity, preferred = preferred, None
+                            elif ready:
+                                identity = ready.popleft()
+                            elif in_flight > 0:
+                                cond.wait(timeout=0.2)
+                                continue
+                            elif waiting:
+                                # Defensive fallback if a hand-crafted plan has a cycle.
+                                identity = next(
+                                    item for item in pending if item in waiting
+                                )
+                                waiting.remove(identity)
+                                deps[identity].clear()
+                            else:
+                                return
+                            if time.monotonic() - last_validated >= VALIDATE_INTERVAL:
+                                try:
+                                    self.validate_current()
+                                except ValueError as exc:
+                                    ready.appendleft(identity)
+                                    self.unchanged(str(exc))
+                                    record_stop("failed", str(exc))
+                                    cond.notify_all()
+                                    return
+                                except BaseException as exc:  # noqa: BLE001
+                                    ready.appendleft(identity)
+                                    halted = True
+                                    unhandled.append(exc)
+                                    cond.notify_all()
+                                    return
+                                last_validated = time.monotonic()
+                            request = self.requests[identity]
+                            params = request["params"]
+                            lines = self.delivered(identity)
+                            if lines:
+                                self.job.setdefault("delivered", {})[identity] = lines
+                                params = delivered_params(
+                                    params, lines, request["context"]
+                                )
+                            else:
+                                self.job.get("delivered", {}).pop(identity, None)
+                            self.job["states"][identity] = {
+                                "state": "sending",
+                                "message": "Awaiting provider response.",
+                            }
+                            in_flight += 1
+                            status_line = (
+                                f"Translating {identity} ({in_flight} active)"
+                                if in_flight > 1
+                                else "Translating " + identity
+                            )
+                            self.save("running", status_line)
+                            self.first = False
+                            break
+
+                    released = False
+                    try:
+                        if local_provider is None:
+                            if self.provider_factory is not None:
+                                created_provider = self.provider_factory()
+                                local_provider = created_provider
+                            else:
+                                local_provider = self.provider
+                        tries = []
+                        try:
+                            response = self._send_live_checked(
+                                local_provider,
+                                params,
+                                tries,
+                                wait_stop=is_halted,
+                                on_rate_limit=note_rate_limit,
+                            )
+                        except _StoppedBeforeSend:
+                            with cond:
+                                self.job["states"][identity] = {
+                                    "state": "pending",
+                                    "message": "",
+                                }
+                                if self.store.stopped(self.job["id"]):
+                                    record_stop(
+                                        "stopped",
+                                        "Stopped at a saved request boundary.",
+                                    )
+                                self.save()
+                                in_flight -= 1
+                                released = True
+                                cond.notify_all()
+                            return
+                        except Exception as exc:  # noqa: BLE001
+                            state, message, effort = self._live_error(tries, exc)
+                            with cond:
+                                self.job["states"][identity] = {
+                                    "state": state,
+                                    "message": message,
+                                }
+                                if effort:
+                                    withdraw(self.job, effort, self.sender)
+                                record_stop(state, message)
+                                self.save()
+                                in_flight -= 1
+                                released = True
+                                cond.notify_all()
+                            return
+
+                        needs_clarify = False
+                        clarify_params = None
+                        with cond:
+                            self.accept(identity, response, checkpoint=False)
+                            if refused(
+                                response, self.sources(identity)
+                            ) and clarify.allowed(identity):
+                                if halted or self.store.stopped(self.job["id"]):
+                                    record_stop(
+                                        "stopped",
+                                        "Stopped before the clarification retry.",
+                                    )
+                                else:
+                                    clarify_params = clarify.begin(identity, params)
+                                    self.job["states"][identity] = {
+                                        "state": "sending",
+                                        "message": "Clarifying the translation context once.",
+                                    }
+                                    self.save(
+                                        "running",
+                                        self.job["states"][identity]["message"],
+                                    )
+                                    needs_clarify = True
+                        self._checkpoint_async()
+
+                        if needs_clarify:
+                            tries = []
+                            try:
+                                response = self._send_live_checked(
+                                    local_provider,
+                                    clarify_params,
+                                    tries,
+                                    wait_stop=is_halted,
+                                    on_rate_limit=note_rate_limit,
+                                )
+                            except _StoppedBeforeSend:
+                                with cond:
+                                    self.job["states"][identity] = {
+                                        "state": "failed",
+                                        "message": REFUSAL_MESSAGE,
+                                    }
+                                    record_stop(
+                                        "stopped",
+                                        "Stopped before the clarification retry.",
+                                    )
+                                    self.save()
+                                    in_flight -= 1
+                                    released = True
+                                    cond.notify_all()
+                                return
+                            except Exception as exc:  # noqa: BLE001
+                                certain = transmission.ended(tries, exc)[1] != "maybe"
+                                state = "failed" if certain else "uncertain"
+                                message = "The clarification retry failed. Review the saved request before further paid work."
+                                with cond:
+                                    self.job["states"][identity] = {
+                                        "state": state,
+                                        "message": message,
+                                    }
+                                    record_stop(state, message)
+                                    self.save()
+                                    in_flight -= 1
+                                    released = True
+                                    cond.notify_all()
+                                return
+                            with cond:
+                                self.accept(identity, response, checkpoint=False)
+                            self._checkpoint_async()
+
+                        with cond:
+                            in_flight -= 1
+                            released = True
+                            if not halted:
+                                next_preferred = None
+                                for child in dependents[identity]:
+                                    deps[child].discard(identity)
+                                    if not deps[child] and child in waiting:
+                                        waiting.remove(child)
+                                        if next_preferred is None:
+                                            next_preferred = child
+                                        else:
+                                            ready.append(child)
+                                preferred = next_preferred
+                            cond.notify_all()
+                    except BaseException as exc:  # noqa: BLE001
+                        with cond:
+                            if not released:
+                                if (
+                                    self.job["states"][identity]["state"] == "sending"
+                                    and local_provider is None
+                                ):
+                                    self.job["states"][identity] = {
+                                        "state": "pending",
+                                        "message": "",
+                                    }
+                                in_flight -= 1
+                            halted = True
+                            unhandled.append(exc)
+                            cond.notify_all()
+                        return
+            finally:
+                if created_provider is not None:
+                    close = getattr(created_provider, "close", None)
+                    if callable(close):
+                        close()
+
+        thread_count = min(self.workers, len(pending))
+        threads = [
+            threading.Thread(
+                target=work,
+                args=(index,),
+                name=f"dazedtl-live-{index}",
+                daemon=True,
+            )
+            for index in range(thread_count)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        if unhandled:
+            raise unhandled[0]
+        if stop_reason is not None:
+            status, message = stop_reason
+            if any(
+                row["state"] == "uncertain" for row in self.job["states"].values()
+            ):
+                status = "uncertain"
+            self.save(status, message)
+            return
         self.finish()
 
     def batch(self):

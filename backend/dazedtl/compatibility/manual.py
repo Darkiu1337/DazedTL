@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import sys
 import threading
 from collections.abc import Callable
@@ -235,6 +236,18 @@ def manual_jobs(source, workspace, lock, allow_providers):
             str(Path(__file__).with_name("manual_worker.py")),
             arguments[3],
         ]
+        if (
+            "DAZEDTL_LIVE_WORKERS" in os.environ
+            and isinstance(kwargs.get("env"), dict)
+            and "DAZEDTL_LIVE_WORKERS" not in kwargs["env"]
+        ):
+            kwargs = {
+                **kwargs,
+                "env": {
+                    **kwargs["env"],
+                    "DAZEDTL_LIVE_WORKERS": os.environ["DAZEDTL_LIVE_WORKERS"],
+                },
+            }
         return native_launch(arguments, **kwargs)
 
     native.launch_worker.layer("dazedtl-worker", launch)

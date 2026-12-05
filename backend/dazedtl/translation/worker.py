@@ -32,7 +32,7 @@ from dazedtl.translation.jobs import Progress, RunStore
 from dazedtl.translation.operations import execute, lifecycle, require_run_baseline
 from dazedtl.translation.ownership import alive
 from dazedtl.translation.project import ProjectWorkspace, scope
-from dazedtl.translation.runner import Runner
+from dazedtl.translation.runner import Runner, live_workers
 
 
 def every(seconds, check):
@@ -170,10 +170,20 @@ def run_locked(workspace, identity, store):
                 )
                 last_report = time.monotonic()
 
-            provider = TranslationProvider(
-                plan["configuration"],
-                worker_secret(workspace, plan["configuration"]),
-                receipt_root=store.folder(identity),
+            secret = worker_secret(workspace, plan["configuration"])
+
+            def make_provider():
+                return TranslationProvider(
+                    plan["configuration"],
+                    secret,
+                    receipt_root=store.folder(identity),
+                )
+
+            provider = make_provider()
+            workers = (
+                live_workers(plan["configuration"])
+                if plan["configuration"]["mode"] == "live"
+                else 1
             )
             # A worker restarted only to cancel the provider batch does not
             # answer anything the assistant is waiting on.
@@ -181,27 +191,38 @@ def run_locked(workspace, identity, store):
                 progress(True, started=True)
             states = None
             recovered = False
-            while True:
-                runner = Runner(store, identity, provider, current, progress)
-                # A Batch can wait for hours, and recovery rereads every saved
-                # response and result, so only the first poll recovers.
-                runner.step(recover=not recovered)
-                recovered = True
-                # Republishing the report reads every saved result, and a
-                # Batch can wait for hours, so only a poll that changed a
-                # request republishes it. What was sent is collected whatever
-                # changed since; only work still to send, such as a chunk
-                # waiting for room, checks that the game still matches
-                # (current), on every poll it waits.
-                if runner.job["states"] != states:
-                    progress(True)
-                    states = runner.job["states"]
-                if runner.job["status"] != "waiting":
-                    return
-                for _ in range(25):
-                    if store.stopped(identity):
-                        break
-                    time.sleep(0.2)
+            try:
+                while True:
+                    runner = Runner(
+                        store,
+                        identity,
+                        provider,
+                        current,
+                        progress,
+                        workers=workers,
+                        provider_factory=make_provider if workers > 1 else None,
+                    )
+                    # A Batch can wait for hours, and recovery rereads every saved
+                    # response and result, so only the first poll recovers.
+                    runner.step(recover=not recovered)
+                    recovered = True
+                    # Republishing the report reads every saved result, and a
+                    # Batch can wait for hours, so only a poll that changed a
+                    # request republishes it. What was sent is collected whatever
+                    # changed since; only work still to send, such as a chunk
+                    # waiting for room, checks that the game still matches
+                    # (current), on every poll it waits.
+                    if runner.job["states"] != states:
+                        progress(True)
+                        states = runner.job["states"]
+                    if runner.job["status"] != "waiting":
+                        return
+                    for _ in range(25):
+                        if store.stopped(identity):
+                            break
+                        time.sleep(0.2)
+            finally:
+                provider.close()
     except InterruptedError as exc:
         job = store.record(identity)
         job.update(status="stopped", message=str(exc))

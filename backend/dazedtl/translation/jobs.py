@@ -1311,6 +1311,7 @@ class Jobs:
                     # A test scenario's stand-ins for the presets
                     # (settings/providers.TEST_ENDPOINTS).
                     *TEST_ENDPOINTS,
+                    "DAZEDTL_LIVE_WORKERS",
                     FOLDER,
                 }
             }
