@@ -34,6 +34,7 @@ namespace NTRSoccerEnglish
             public Regex RegexAtStart;    // \G variant — matches at walker position
             public string Template;       // EN template with {0},{1},...
             public string FirstLiteral;   // first literal chunk, used as a fast skip
+            public string[] RequiredLiterals; // ordered literal anchors required before regex
             public int LiteralLen;        // total literal length, sorts by specificity
             public int[] Slots;           // Slots[g-1] = placeholder index captured by group g
         }
@@ -41,6 +42,9 @@ namespace NTRSoccerEnglish
         // .NET composite format: {index[,alignment][:format]}
         private static readonly Regex PlaceholderRe = new Regex(
             @"\{\d+(?:,-?\d+)?(?::[^{}]*)?\}", RegexOptions.Compiled);
+        private static readonly Regex AdjacentPlaceholdersRe = new Regex(
+            @"(?:\{\d+(?:,-?\d+)?(?::[^{}]*)?\}){2,}", RegexOptions.Compiled);
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(20);
 
         // captured runtime values can't contain Japanese letters — that's the
         // signature of a pattern over-matching. Letters only, so a value the
@@ -114,8 +118,12 @@ namespace NTRSoccerEnglish
                         // pattern too, matched with CRs removed on both sides
                         if (PlaceholderRe.IsMatch(kv.Key))
                         {
-                            _patterns.Add(BuildPattern(WithoutCr(kv.Key), value));
-                            patterns++;
+                            var built = BuildPattern(WithoutCr(kv.Key), value);
+                            if (built != null)
+                            {
+                                _patterns.Add(built);
+                                patterns++;
+                            }
                         }
                         else
                         {
@@ -226,7 +234,10 @@ namespace NTRSoccerEnglish
                 var p = _patterns[pi];
                 if (p.FirstLiteral.Length > 0 &&
                     !text.StartsWith(p.FirstLiteral, StringComparison.Ordinal)) continue;
-                var m = p.Regex.Match(text);
+                if (!HasRequiredLiterals(text, 0, p.RequiredLiterals)) continue;
+                Match m;
+                try { m = p.Regex.Match(text); }
+                catch (RegexMatchTimeoutException) { continue; }
                 if (!m.Success) continue;
 
                 var resolved = new string[m.Groups.Count];
@@ -349,7 +360,10 @@ namespace NTRSoccerEnglish
                         if (string.CompareOrdinal(input, pos, p.FirstLiteral, 0,
                                 p.FirstLiteral.Length) != 0) continue;
                     }
-                    var m = p.RegexAtStart.Match(input, pos);
+                    if (!HasRequiredLiterals(input, pos, p.RequiredLiterals)) continue;
+                    Match m;
+                    try { m = p.RegexAtStart.Match(input, pos); }
+                    catch (RegexMatchTimeoutException) { continue; }
                     if (!m.Success || m.Index != pos) continue;
 
                     var resolved = new string[m.Groups.Count];
@@ -408,13 +422,36 @@ namespace NTRSoccerEnglish
             return any ? n : -1;
         }
 
+        private static bool HasRequiredLiterals(string text, int startIndex, string[] literals)
+        {
+            int cursor = startIndex;
+            for (int i = 0; i < literals.Length; i++)
+            {
+                int found = text.IndexOf(literals[i], cursor, StringComparison.Ordinal);
+                if (found < 0) return false;
+                cursor = found + literals[i].Length;
+            }
+            return true;
+        }
+
         private static FormatPattern BuildPattern(string jpFormat, string enTemplate)
         {
+            jpFormat = AdjacentPlaceholdersRe.Replace(jpFormat, m =>
+            {
+                if (enTemplate.IndexOf(m.Value, StringComparison.Ordinal) < 0)
+                    return m.Value;
+                var first = PlaceholderRe.Match(m.Value).Value;
+                enTemplate = enTemplate.Replace(m.Value, first);
+                return first;
+            });
+            if (AdjacentPlaceholdersRe.IsMatch(jpFormat)) return null;
+
             var sb = new StringBuilder();
             sb.Append('^');
             int idx = 0;
             int literalLen = 0;
             string firstLiteral = null;
+            var requiredLiterals = new List<string>();
             var slots = new List<int>();
             while (idx < jpFormat.Length)
             {
@@ -424,6 +461,7 @@ namespace NTRSoccerEnglish
                     var tail = jpFormat.Substring(idx);
                     sb.Append(Regex.Escape(tail));
                     literalLen += tail.Length;
+                    requiredLiterals.Add(tail);
                     if (firstLiteral == null) firstLiteral = tail;
                     break;
                 }
@@ -431,6 +469,7 @@ namespace NTRSoccerEnglish
                 {
                     var literal = jpFormat.Substring(idx, pm.Index - idx);
                     if (firstLiteral == null) firstLiteral = literal;
+                    requiredLiterals.Add(literal);
                     sb.Append(Regex.Escape(literal));
                     literalLen += literal.Length;
                 }
@@ -442,17 +481,21 @@ namespace NTRSoccerEnglish
                 slots.Add(ExtractSlot(pm.Value));   // "{1}は{0}" captures groups for slots 1,0
                 idx = pm.Index + pm.Length;
             }
+            if (literalLen == 0) return null;
             string body = sb.ToString();
             string anchored = body + "$";
             string atStart = "\\G" + body.Substring(1);
             return new FormatPattern
             {
                 Regex = new Regex(anchored,
-                    RegexOptions.Compiled | RegexOptions.Singleline | RegexOptions.CultureInvariant),
+                    RegexOptions.Compiled | RegexOptions.Singleline | RegexOptions.CultureInvariant,
+                    RegexTimeout),
                 RegexAtStart = new Regex(atStart,
-                    RegexOptions.Compiled | RegexOptions.Singleline | RegexOptions.CultureInvariant),
+                    RegexOptions.Compiled | RegexOptions.Singleline | RegexOptions.CultureInvariant,
+                    RegexTimeout),
                 Template = enTemplate,
                 FirstLiteral = firstLiteral ?? "",
+                RequiredLiterals = requiredLiterals.ToArray(),
                 LiteralLen = literalLen,
                 Slots = slots.ToArray(),
             };

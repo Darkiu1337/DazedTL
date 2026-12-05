@@ -111,6 +111,7 @@ the one failure mode that is invisible in play: a stale translation silently
 substituted for content it was not built from. Log the unrecognised file's header
 and what to re-run. Ship a `DumpLoadedCsv` debug option that writes every CSV the
 game parses - that is how you catch one the extractor missed after an update.
+When hooking `TextAsset.get_text` directly, cache hit/miss results per `TextAsset` instance (e.g. `ConditionalWeakTable<TextAsset, ...>`) so repeated reads never re-hash large scripts on the main thread.
 
 ### BOM discipline
 
@@ -151,6 +152,7 @@ A gate on kana and kanji alone never looks up a punctuation-only line: Labyrinth
 The predicate is true for `……。` and false for `...` and `♡`, so the English the store returns is never looked up again; leave out only the marks this game's English keeps on purpose.
 **Gate the compose/pattern paths behind that predicate** and **reject a compose result that leaves any of it in the passthrough** - otherwise a 2-char key like `ん？` corrupts novel strings mid-word (`さん？`→`さHm?`).
 Cap the hit/miss caches (dynamic timers/counters grow them unbounded).
+**Guard format-pattern regexes against catastrophic backtracking**, as the template's `BuildPattern` does: collapse adjacent placeholder runs (such as `{0}{3}{1}{4}`) when they appear verbatim in the English template, skip any pattern that still has adjacent placeholders or zero literal characters, pre-check all literal anchors in order before calling `Regex.Match`, and construct each `Regex` with a short match timeout (`20ms`) catching `RegexMatchTimeoutException`. Without this, a single format string like `{0}{3}{1}{4}（{2}）` emits four consecutive `(.*?)` wildcards (`O(N^4)`) and freezes Unity's main thread on long strings.
 Log every string the predicate matches but the store cannot translate to `untranslated.txt` for the QA loop.
 Hand-rolled flat JSON parser (`{ "<jp>": "<en>" }`) - no external deps.
 

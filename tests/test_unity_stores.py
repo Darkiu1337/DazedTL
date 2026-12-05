@@ -47,7 +47,15 @@ TRANSLATIONS = {
     "{1}は{0}": "{0} is {1}",
     "【{1}】{0}点": "{0} points [{1}]",
     "合計：": "Total: ",
+    # Adjacent placeholders preserved verbatim collapse to one capture instead
+    # of emitting O(N^4) consecutive wildcards.
+    "{0}{3}{1}{4}（{2}）": "{0}{3}{1}{4} ({2})",
+    # Uncollapsible adjacent placeholders and literal-less patterns are skipped.
+    "{0}{1}：": "{1} / {0}:",
+    "{0}": "should-never-match",
 }
+LONG_UNMATCHED_PAREN = "あ" * 180 + "（" + "い" * 180
+LONG_UNMATCHED_COLON = "あ" * 180 + "："
 SHOWN = {
     # An item with an alignment and a format is a placeholder, not literal
     # text, so the line the game fills is a pattern and not left Japanese.
@@ -56,6 +64,9 @@ SHOWN = {
     # whole line and in a line the compose walk builds from pieces.
     "Alexは42": "42 is Alex",
     "合計：【Alex】42点": "Total: 42 points [Alex]",
+    "Hero（Lv5）": "Hero (Lv5)",
+    LONG_UNMATCHED_PAREN: LONG_UNMATCHED_PAREN,
+    LONG_UNMATCHED_COLON: LONG_UNMATCHED_COLON,
 }
 
 
