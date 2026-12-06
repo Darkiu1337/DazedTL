@@ -5,13 +5,13 @@ Fork of [dazedanon/DazedTL](https://github.com/dazedanon/DazedTL) with parallel 
 ## Changes over upstream
 
 - **Assistant-led Live API** (`backend/dazedtl/translation/runner.py`, `worker.py`, `jobs.py`, `compatibility/translation.py`):
-  - Translates independent scenes/files and pure UI requests in parallel (default **5 workers** on remote APIs such as OpenCode Go; automatically **1** on local servers such as LM Studio).
+  - Translates independent scenes/files and pure UI requests in parallel (default **6 workers** on remote APIs such as OpenCode Go; automatically **1** on local servers such as LM Studio).
   - Keeps split scenes strictly sequential so `delivered` target-language context is 100% preserved within every scene.
   - Gives each worker its own `TranslationProvider` client (`x-opencode-session`) and warm chain affinity to preserve prompt cache hits.
   - Adds bounded exponential backoff retry (`Retry-After` aware) for strictly unbilled `HTTP 429` rate-limit responses.
   - Raises Live HTTP client timeout from `45s` to `300s` for reasoning models (e.g. DeepSeek V4.1 Flash).
 - **Guided Live API (RPG Maker MV/MZ & VX Ace)** (`backend/dazedtl/compatibility/manual_worker.py`, `manual.py`):
-  - Layers `fileThreads = live_workers(...)` (default `5` on remote APIs) and `timeout = 300s` during Live runs without altering saved settings, estimates, or Batch jobs.
+  - Layers `fileThreads = live_workers(...)` (default `6` on remote APIs) and `timeout = 300s` during Live runs without altering saved settings, estimates, or Batch jobs.
 - **Unity BepInEx plugin templates** (`Unity BepInEx Translation Plugin Template` + `Reference Pipelines` `TranslationStore.cs` & `engine-unity-mono.md`):
   - Fixes catastrophic regex backtracking (`O(N^k)` freezes / "Not Responding") in `BuildPattern` by collapsing verbatim adjacent placeholder runs (e.g. `{0}{3}{1}{4}`), skipping uncollapsible adjacent-placeholder or zero-literal patterns, pre-checking ordered literal anchors before invoking regexes, and applying a `20ms` `Regex` match timeout.
   - Documents per-instance `ConditionalWeakTable<TextAsset, ...>` caching for `TextAsset.get_text` hooks to avoid repeated hashing on the main thread.

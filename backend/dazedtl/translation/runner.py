@@ -67,7 +67,7 @@ UNMATCHED = "Returned request IDs are incomplete or belong to another job. Attac
 # Default concurrent streams for cloud Live API runs, each with its own
 # provider client and gateway session (settings/providers gateway_headers) so
 # prompt caches stay warm while independent scenes translate in parallel.
-DEFAULT_LIVE_WORKERS = 5
+DEFAULT_LIVE_WORKERS = 6
 MAX_LIVE_WORKERS = 10
 LIVE_WORKERS_ENV = "DAZEDTL_LIVE_WORKERS"
 # Bounded retries for strictly unbilled HTTP 429 rate-limit refusals.
