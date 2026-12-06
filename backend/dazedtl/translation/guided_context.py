@@ -11,6 +11,7 @@ from util.guidance_documents import HANDOFF
 
 from dazedtl.actions import label
 from dazedtl.freshness import Basis, compare
+from dazedtl.languages import pair_note
 from dazedtl.settings import language_pair
 from dazedtl.storage import write_json
 
@@ -104,7 +105,9 @@ class GuidedContext:
         task = self._task(project_id, name)
         _project, native = self.guided.record(project_id)
         opening = task_opening(native["source"], read_only=name in FINDINGS_ONLY)
-        return {**task, "text": opening + task["text"]}
+        pair = language_pair.pair(self.guided.settings, native["source"])
+        note = "" if name == "qa" else pair_note(pair["source"], pair["target"])
+        return {**task, "text": opening + note + task["text"]}
 
     def _task(self, project_id, name):
         # The assistant reads every document from its file, the notes too.
@@ -230,6 +233,8 @@ class GuidedContext:
                 # coordinator of its discovery subagents (assistant_tasks).
                 **({"coordinator": True} if thorough else {}),
             }
+            pair = language_pair.pair(self.guided.settings, root)
+            note = pair_note(pair["source"], pair["target"])
             text = (
                 ace_note(native, speakers=True)
                 + speaker_setup.instructions(request, command)
@@ -239,6 +244,7 @@ class GuidedContext:
                     )
                 )
                 + "\n## Glossary and context investigation (after the local speaker scan)\n"
+                + note
                 + text
             )
         if name == "wrap":

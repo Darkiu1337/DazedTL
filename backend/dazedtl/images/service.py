@@ -20,7 +20,7 @@ from dazedtl import foreign_work, system
 from dazedtl.compatibility.images import ImageCompatibility
 from dazedtl.foreign_work import ForeignWorkError
 from dazedtl.freshness import Basis, Digests, compare, signature, signature_settled
-from dazedtl.languages import ENGLISH, JAPANESE
+from dazedtl.languages import ENGLISH, JAPANESE, pair_note
 from dazedtl.settings import language_pair
 from dazedtl.storage import write_bytes, write_json
 from dazedtl.translation import originals as game_originals
@@ -2180,8 +2180,10 @@ class ImageService:
         root = self.record(project_id)[1]
         # Assistant-led's own assistant read the opening in its starting prompt.
         opening = task_opening(root, read_only=request["kind"] == "discovery")
-        contract = ("" if own else opening) + self._contract(
-            request, request_path, own, language_pair.pair(self.settings, root)
+        pair = language_pair.pair(self.settings, root)
+        note = pair_note(pair["source"], pair["target"])
+        contract = ("" if own else opening + note) + self._contract(
+            request, request_path, own, pair
         )
         if request["kind"] == "editing":
             skill = self.adapter.skill(root, self._profile(project_id))

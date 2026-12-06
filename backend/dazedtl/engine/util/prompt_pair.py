@@ -59,8 +59,9 @@ SFX_HEADING = "Japanese SFX reference"
 
 def run_language(value=None) -> str:
     """A run's target as the engine names it: *value*, or the run's
-    ``language`` setting, capitalized."""
-    return (value or os.getenv("language", "english")).capitalize()
+    ``language`` setting, capitalized without lowercasing qualifiers like (BR)."""
+    text = str(value or os.getenv("language", "english")).strip()
+    return text[:1].upper() + text[1:] if text else text
 
 
 def _same(language, name) -> bool:

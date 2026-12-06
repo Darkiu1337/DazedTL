@@ -25,7 +25,7 @@ from util.game_settings import (
 from util.languages import ENGLISH, UNTRANSLATED_TEXT, reading, source_pattern
 from util.paths import PROMPT_PATH, glossary_base_text
 from util.playtest.checks import reading as playtest_reading
-from util.prompt_pair import render, render_for_run
+from util.prompt_pair import pair_note, render, render_for_run, run_language
 from util.qa.mechanical import evidence
 from util.qa.selection import _number_defect
 from util.rpgmaker_qa_preflight import _untranslated as preflight_untranslated
@@ -657,3 +657,39 @@ class LanguageTests(unittest.TestCase):
                     self.assertEqual(written["locale"], locale, target)
                     if locale != "ja_JP":
                         self.assertEqual(written["_original"]["locale"], "ja_JP")
+
+    def test_run_language_preserves_qualifier_case_and_guided_briefs_include_pair_note(
+        self,
+    ):
+        from dazedtl.translation.guided_context import GuidedContext
+
+        self.assertEqual(run_language("english"), "English")
+        self.assertEqual(run_language("Português (BR)"), "Português (BR)")
+        self.assertEqual(run_language("Portuguese (Brazil)"), "Portuguese (Brazil)")
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            save_language_pair(root, "Japanese", "Português (BR)")
+            guided = SimpleNamespace(
+                settings=SimpleNamespace(
+                    source_language=lambda: "Japanese",
+                    language=lambda: "English",
+                ),
+                record=lambda _pid: (
+                    {"source": str(root)},
+                    {"source": str(root), "id": "native-1", "engine": "MVMZ"},
+                ),
+            )
+            context = GuidedContext(guided)
+            context._task = lambda _pid, _name: {"text": "BODY"}
+            pt_text = context.skill("proj-1", "setup")["text"]
+            self.assertIn(pair_note("Japanese", "Português (BR)"), pt_text)
+            self.assertTrue(pt_text.endswith("BODY"))
+
+            # Text QA already prepends pair_note inside util/qa/briefs.
+            qa_text = context.skill("proj-1", "qa")["text"]
+            self.assertNotIn("Languages: this game's text is in", qa_text)
+
+            save_language_pair(root, "Japanese", "English")
+            en_text = context.skill("proj-1", "setup")["text"]
+            self.assertNotIn("Languages: this game's text is in", en_text)

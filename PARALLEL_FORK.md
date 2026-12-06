@@ -12,6 +12,9 @@ Fork of [dazedanon/DazedTL](https://github.com/dazedanon/DazedTL) with parallel 
   - Raises Live HTTP client timeout from `45s` to `300s` for reasoning models (e.g. DeepSeek V4.1 Flash).
 - **Guided Live API (RPG Maker MV/MZ & VX Ace)** (`backend/dazedtl/compatibility/manual_worker.py`, `manual.py`):
   - Layers `fileThreads = live_workers(...)` (default `6` on remote APIs) and `timeout = 300s` during Live runs without altering saved settings, estimates, or Batch jobs.
+- **Non-English target language propagation** (`backend/dazedtl/translation/guided_context.py`, `images/service.py`, `engine/util/prompt_pair.py`):
+  - Includes `pair_note(source, target)` in copied Guided assistant briefs (`setup` / Names & glossary, `wrap`, `walkthrough`, `advanced`, and Guided image discovery/editing) so non-English targets such as `Português (BR)` are honored instead of falling back to English guidance.
+  - Preserves uppercase region qualifiers (e.g. `(BR)`) in `run_language()` instead of lowercasing them with `.capitalize()`.
 - **Unity BepInEx plugin templates** (`Unity BepInEx Translation Plugin Template` + `Reference Pipelines` `TranslationStore.cs` & `engine-unity-mono.md`):
   - Fixes catastrophic regex backtracking (`O(N^k)` freezes / "Not Responding") in `BuildPattern` by collapsing verbatim adjacent placeholder runs (e.g. `{0}{3}{1}{4}`), skipping uncollapsible adjacent-placeholder or zero-literal patterns, pre-checking ordered literal anchors before invoking regexes, and applying a `20ms` `Regex` match timeout.
   - Documents per-instance `ConditionalWeakTable<TextAsset, ...>` caching for `TextAsset.get_text` hooks to avoid repeated hashing on the main thread.
