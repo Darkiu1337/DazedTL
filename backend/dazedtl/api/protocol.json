@@ -1,5 +1,5 @@
 {
-  "version": "0aac055152aea63e",
+  "version": "a1a5b2ac0c8a26c4",
   "methods": {
     "workspace_snapshot": {
       "refresh": false,
@@ -71,6 +71,14 @@
     },
     "settings_publishing": {
       "refresh": true,
+      "duringClose": false
+    },
+    "settings_concurrency_get": {
+      "refresh": false,
+      "duringClose": false
+    },
+    "settings_concurrency_save": {
+      "refresh": false,
       "duringClose": false
     },
     "settings_window_title": {

@@ -3,7 +3,6 @@
 import hashlib
 import importlib.util
 import json
-import os
 import sys
 import threading
 from collections.abc import Callable
@@ -237,14 +236,13 @@ def manual_jobs(source, workspace, lock, allow_providers):
             arguments[3],
         ]
         if isinstance(kwargs.get("env"), dict):
+            from dazedtl.settings import concurrency
+
+            configured = concurrency.worker_env(Path(workspace).parent)
             forwarded = {
-                name: os.environ[name]
-                for name in (
-                    "DAZEDTL_LIVE_WORKERS",
-                    "DAZEDTL_PARALLEL_EVENTS",
-                    "DAZEDTL_PARALLEL_EVENTS_MIN_UNITS",
-                )
-                if name in os.environ and name not in kwargs["env"]
+                name: value
+                for name, value in configured.items()
+                if name not in kwargs["env"]
             }
             if forwarded:
                 kwargs = {**kwargs, "env": {**kwargs["env"], **forwarded}}

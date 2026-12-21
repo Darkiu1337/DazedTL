@@ -1316,6 +1316,11 @@ class Jobs:
                 }
             }
         )
+        from dazedtl.settings import concurrency as _concurrency
+
+        configured_env = _concurrency.worker_env(self.store.workspace)
+        if "DAZEDTL_LIVE_WORKERS" not in environment:
+            environment["DAZEDTL_LIVE_WORKERS"] = configured_env["DAZEDTL_LIVE_WORKERS"]
         environment.update(
             PYTHON_DOTENV_DISABLED="1",
             PYTHONNOUSERSITE="1",

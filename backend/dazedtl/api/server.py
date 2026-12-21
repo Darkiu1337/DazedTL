@@ -873,6 +873,23 @@ class Application:
         self.sync_game_update()
         return settings
 
+    def settings_concurrency_get(self):
+        from dazedtl.settings import concurrency
+
+        return concurrency.describe(self.workspace)
+
+    def settings_concurrency_save(
+        self, live_workers, parallel_events, parallel_events_min_units
+    ):
+        from dazedtl.settings import concurrency
+
+        return concurrency.save(
+            self.workspace,
+            live_workers=live_workers,
+            parallel_events=parallel_events,
+            parallel_events_min_units=parallel_events_min_units,
+        )
+
     def settings_window_title(self, translator):
         """The window title `translator` gives the open game, for Settings'
         preview."""
@@ -1082,6 +1099,14 @@ def routes(app):
         "settings_publishing": (
             app.settings_publishing,
             lambda value, _params: views.settings(value),
+        ),
+        "settings_concurrency_get": (
+            app.settings_concurrency_get,
+            lambda value, _params: value,
+        ),
+        "settings_concurrency_save": (
+            app.settings_concurrency_save,
+            lambda value, _params: value,
         ),
         "project_game_update": (app.project_game_update, lambda value, _params: value),
         "settings_window_title": (

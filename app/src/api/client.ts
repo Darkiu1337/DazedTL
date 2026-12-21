@@ -520,6 +520,17 @@ export const api = {
     }),
   savePublishing: (revision: number, values: PublishingSettings) =>
     request("settings_publishing", { revision, ...values }),
+  concurrency: () => request("settings_concurrency_get", {}),
+  saveConcurrency: (values: {
+    liveWorkers: number;
+    parallelEvents: boolean;
+    parallelEventsMinUnits: number;
+  }) =>
+    request("settings_concurrency_save", {
+      live_workers: values.liveWorkers,
+      parallel_events: values.parallelEvents,
+      parallel_events_min_units: values.parallelEventsMinUnits,
+    }),
   windowTitle: (translator: string) =>
     request("settings_window_title", { translator }),
   saveConnection: (revision: number, input: ConnectionInput) =>

@@ -43,9 +43,7 @@ def _import_modules():
 
 
 def _mk_page(n_401):
-    return {
-        "list": [{"code": 401, "parameters": [f"line {i}"]} for i in range(n_401)]
-    }
+    return {"list": [{"code": 401, "parameters": [f"line {i}"]} for i in range(n_401)]}
 
 
 def _mk_common_event(eid, n_401):
@@ -69,22 +67,22 @@ class ParallelEventsTests(unittest.TestCase):
 
     def test_off_by_default_and_respects_threshold_and_modes(self):
         mz = self.mz
-        with patch.dict(
-            os.environ,
-            {
-                "fileThreads": "6",
-                "BATCH_PHASE": "",
-                "DAZEDTL_PARALLEL_EVENTS": "",
-                "DAZEDTL_PARALLEL_EVENTS_MIN_UNITS": "",
-            },
-            clear=False,
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "fileThreads": "6",
+                    "BATCH_PHASE": "",
+                    "DAZEDTL_PARALLEL_EVENTS": "",
+                    "DAZEDTL_PARALLEL_EVENTS_MIN_UNITS": "",
+                },
+                clear=False,
+            ),
+            patch.object(mz, "ESTIMATE", False),
+            patch.object(mz, "SPEAKER_PARSE_MODE", False),
+            patch.object(mz, "PREFLIGHT_COUNT_MODE", False),
         ):
-            with (
-                patch.object(mz, "ESTIMATE", False),
-                patch.object(mz, "SPEAKER_PARSE_MODE", False),
-                patch.object(mz, "PREFLIGHT_COUNT_MODE", False),
-            ):
-                self.assertEqual(mz._parallel_event_workers(5000), 1)
+            self.assertEqual(mz._parallel_event_workers(5000), 1)
 
         with patch.dict(
             os.environ,
@@ -110,22 +108,22 @@ class ParallelEventsTests(unittest.TestCase):
             with patch.object(mz, "PREFLIGHT_COUNT_MODE", True):
                 self.assertEqual(mz._parallel_event_workers(5000), 1)
 
-        with patch.dict(
-            os.environ,
-            {
-                "fileThreads": "6",
-                "BATCH_PHASE": "collect",
-                "DAZEDTL_PARALLEL_EVENTS": "1",
-                "DAZEDTL_PARALLEL_EVENTS_MIN_UNITS": "10",
-            },
-            clear=False,
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "fileThreads": "6",
+                    "BATCH_PHASE": "collect",
+                    "DAZEDTL_PARALLEL_EVENTS": "1",
+                    "DAZEDTL_PARALLEL_EVENTS_MIN_UNITS": "10",
+                },
+                clear=False,
+            ),
+            patch.object(mz, "ESTIMATE", False),
+            patch.object(mz, "SPEAKER_PARSE_MODE", False),
+            patch.object(mz, "PREFLIGHT_COUNT_MODE", False),
         ):
-            with (
-                patch.object(mz, "ESTIMATE", False),
-                patch.object(mz, "SPEAKER_PARSE_MODE", False),
-                patch.object(mz, "PREFLIGHT_COUNT_MODE", False),
-            ):
-                self.assertEqual(mz._parallel_event_workers(5000), 1)
+            self.assertEqual(mz._parallel_event_workers(5000), 1)
 
     def test_gateway_session_scope_sets_and_restores_extra_headers(self):
         tr = self.tr
@@ -167,8 +165,7 @@ class ParallelEventsTests(unittest.TestCase):
     def test_chunk_event_groups_never_splits_events(self):
         mz = self.mz
         groups = [
-            (None, [(_mk_common_event(i, 60), f"common event {i}")])
-            for i in range(10)
+            (None, [(_mk_common_event(i, 60), f"common event {i}")]) for i in range(10)
         ]
         chunks = mz._chunk_event_groups(groups, target_units=150)
         self.assertEqual([len(chunk) for chunk in chunks], [2, 2, 2, 2, 2])
@@ -230,7 +227,9 @@ class ParallelEventsTests(unittest.TestCase):
             patch.object(mz, "PROGRESS_SAVE_INTERVAL_SECONDS", 0.0),
             patch.object(mz, "searchCodes", side_effect=fake_search),
             patch.object(
-                mz, "write_output", side_effect=lambda fn, body, newline="\n": saves.append(fn)
+                mz,
+                "write_output",
+                side_effect=lambda fn, body, newline="\n": saves.append(fn),
             ),
         ):
             out_data, out_tokens, err = mz.parseCommonEvents(data, "CommonEvents.json")
@@ -331,9 +330,7 @@ class ParallelEventsTests(unittest.TestCase):
             patch.object(mz, "SOURCE_TEXT", 0),
             patch.object(mz, "_translate_event_notes", side_effect=fake_notes),
             patch.object(mz, "translateLBNames", return_value=[0, 0]),
-            patch.object(
-                mz, "translateAI", return_value=["Vila", [1, 1]]
-            ),
+            patch.object(mz, "translateAI", return_value=["Vila", [1, 1]]),
             patch.object(mz, "searchCodes", side_effect=fake_search),
             patch.object(mz, "write_output", return_value=None),
         ):
@@ -345,6 +342,69 @@ class ParallelEventsTests(unittest.TestCase):
         self.assertEqual(out_tokens, [37, 73])
         self.assertEqual(sorted(noted_events), [1, 2, 3, 4])
         self.assertGreaterEqual(max_active, 3)
+
+    def test_concurrency_settings_persistence_validation_and_env_override(self):
+        import tempfile
+
+        from dazedtl.settings import concurrency
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            # Defaults before any file exists.
+            initial = concurrency.load(ws)
+            self.assertEqual(
+                initial,
+                {
+                    "liveWorkers": 6,
+                    "parallelEvents": False,
+                    "parallelEventsMinUnits": 1000,
+                },
+            )
+            saved = concurrency.save(
+                ws,
+                live_workers=9,
+                parallel_events=True,
+                parallel_events_min_units=500,
+            )
+            self.assertEqual(saved["liveWorkers"], 9)
+            self.assertTrue(saved["parallelEvents"])
+            self.assertEqual(saved["parallelEventsMinUnits"], 500)
+            self.assertEqual(saved["envOverrides"], [])
+
+            with patch.dict(
+                os.environ,
+                {
+                    "DAZEDTL_LIVE_WORKERS": "",
+                    "DAZEDTL_PARALLEL_EVENTS": "",
+                    "DAZEDTL_PARALLEL_EVENTS_MIN_UNITS": "",
+                },
+                clear=False,
+            ):
+                env = concurrency.worker_env(ws)
+                self.assertEqual(env["DAZEDTL_LIVE_WORKERS"], "9")
+                self.assertEqual(env["DAZEDTL_PARALLEL_EVENTS"], "1")
+                self.assertEqual(env["DAZEDTL_PARALLEL_EVENTS_MIN_UNITS"], "500")
+
+            # Launch-time env vars take precedence over saved GUI settings.
+            with patch.dict(
+                os.environ,
+                {"DAZEDTL_LIVE_WORKERS": "4", "DAZEDTL_PARALLEL_EVENTS": "0"},
+                clear=False,
+            ):
+                env = concurrency.worker_env(ws)
+                self.assertEqual(env["DAZEDTL_LIVE_WORKERS"], "4")
+                self.assertEqual(env["DAZEDTL_PARALLEL_EVENTS"], "0")
+                described = concurrency.describe(ws)
+                self.assertIn("DAZEDTL_LIVE_WORKERS", described["envOverrides"])
+                self.assertIn("DAZEDTL_PARALLEL_EVENTS", described["envOverrides"])
+
+            with self.assertRaises(ValueError):
+                concurrency.save(
+                    ws,
+                    live_workers=11,
+                    parallel_events=False,
+                    parallel_events_min_units=1000,
+                )
 
 
 if __name__ == "__main__":

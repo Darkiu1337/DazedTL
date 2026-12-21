@@ -4743,6 +4743,19 @@ export type PublishingSettingsRequest = {
   translator: string;
 };
 
+export type ConcurrencySettings = {
+  liveWorkers: number;
+  parallelEvents: boolean;
+  parallelEventsMinUnits: number;
+  envOverrides: string[];
+};
+
+export type ConcurrencySettingsRequest = {
+  live_workers: number;
+  parallel_events: boolean;
+  parallel_events_min_units: number;
+};
+
 export type ManualGameUpdateRequest = {
   project_id: string;
   install: boolean;
@@ -4778,6 +4791,14 @@ export type RpcContract = {
   settings_publishing: {
     request: PublishingSettingsRequest;
     response: Settings;
+  };
+  settings_concurrency_get: {
+    request: NoParams;
+    response: ConcurrencySettings;
+  };
+  settings_concurrency_save: {
+    request: ConcurrencySettingsRequest;
+    response: ConcurrencySettings;
   };
   settings_window_title: {
     request: WindowTitleRequest;

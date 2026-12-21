@@ -1076,6 +1076,19 @@ class PublishingSettingsRequest(TypedDict):
     translator: str
 
 
+class ConcurrencySettings(TypedDict):
+    liveWorkers: int
+    parallelEvents: bool
+    parallelEventsMinUnits: int
+    envOverrides: list[str]
+
+
+class ConcurrencySettingsRequest(TypedDict):
+    live_workers: int
+    parallel_events: bool
+    parallel_events_min_units: int
+
+
 class ManualGameUpdateRequest(TypedDict):
     project_id: str
     # Copy GameUpdate into the game, or take it out.
@@ -1124,6 +1137,10 @@ METHODS: dict[str, Method] = {
     # GameUpdate's defaults, whose config the open game follows, and the
     # translator's name in window titles.
     "settings_publishing": Method(PublishingSettingsRequest, Settings),
+    "settings_concurrency_get": Method(NoParams, ConcurrencySettings, refresh=False),
+    "settings_concurrency_save": Method(
+        ConcurrencySettingsRequest, ConcurrencySettings, refresh=False
+    ),
     # Read while the translator's name is typed.
     "settings_window_title": Method(
         WindowTitleRequest, WindowTitlePreview, refresh=False

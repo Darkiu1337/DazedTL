@@ -8,6 +8,7 @@ import { useSettingsDraft } from "./useSettingsDraft";
 import ConnectionEditor from "./ConnectionEditor";
 import { ModelMenu } from "./ModelMenu";
 import TranslationDefaults from "./TranslationDefaults";
+import ConcurrencySettings from "./ConcurrencySettings";
 import PublishingSettings from "./PublishingSettings";
 import Updates from "./Updates";
 import Notifications from "./Notifications";
@@ -32,6 +33,7 @@ import type { PublishingSettings as PublishingValues } from "../../api/contracts
 const sections = [
   { id: "api", label: "API connections" },
   { id: "preferences", label: "Translation defaults" },
+  { id: "performance", label: "Performance" },
   { id: "publishing", label: "Publishing" },
   { id: "notifications", label: "Notifications" },
   { id: "updates", label: "Updates" },
@@ -394,6 +396,7 @@ export default function Settings({
               }
             />
           ),
+          performance: <ConcurrencySettings />,
           publishing: !config ? (
             loading
           ) : (

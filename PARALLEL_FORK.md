@@ -27,6 +27,8 @@ cd DazedTL
 ./START.sh
 ```
 
+You can configure both in the app under **Settings → Performance** (changes apply to the next translation run), or override them via environment variables when launching:
+
 To adjust concurrency (1–10 workers):
 
 ```bash
