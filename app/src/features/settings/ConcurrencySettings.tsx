@@ -179,7 +179,7 @@ export default function ConcurrencySettings() {
                 type="number"
                 min={1}
                 max={1000000}
-                step={100}
+                step={1}
                 inputMode="numeric"
                 disabled={!draft.parallelEvents}
                 value={draft.parallelEventsMinUnits}
