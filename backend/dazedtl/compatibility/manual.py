@@ -236,18 +236,18 @@ def manual_jobs(source, workspace, lock, allow_providers):
             str(Path(__file__).with_name("manual_worker.py")),
             arguments[3],
         ]
-        if (
-            "DAZEDTL_LIVE_WORKERS" in os.environ
-            and isinstance(kwargs.get("env"), dict)
-            and "DAZEDTL_LIVE_WORKERS" not in kwargs["env"]
-        ):
-            kwargs = {
-                **kwargs,
-                "env": {
-                    **kwargs["env"],
-                    "DAZEDTL_LIVE_WORKERS": os.environ["DAZEDTL_LIVE_WORKERS"],
-                },
+        if isinstance(kwargs.get("env"), dict):
+            forwarded = {
+                name: os.environ[name]
+                for name in (
+                    "DAZEDTL_LIVE_WORKERS",
+                    "DAZEDTL_PARALLEL_EVENTS",
+                    "DAZEDTL_PARALLEL_EVENTS_MIN_UNITS",
+                )
+                if name in os.environ and name not in kwargs["env"]
             }
+            if forwarded:
+                kwargs = {**kwargs, "env": {**kwargs["env"], **forwarded}}
         return native_launch(arguments, **kwargs)
 
     native.launch_worker.layer("dazedtl-worker", launch)

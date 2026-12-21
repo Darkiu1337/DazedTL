@@ -33,6 +33,20 @@ To adjust concurrency (1–10 workers):
 DAZEDTL_LIVE_WORKERS=6 ./START.sh
 ```
 
+To also parallelize independent events **inside** large RPG Maker MV/MZ files (`CommonEvents.json` and `Map*.json` with 1,000+ translatable units by default), while keeping every event sequential with its own `x-opencode-session` prompt cache:
+
+```bash
+DAZEDTL_PARALLEL_EVENTS=1 ./START.sh
+```
+
+You can combine both and optionally override the minimum file size threshold:
+
+```bash
+DAZEDTL_LIVE_WORKERS=10 DAZEDTL_PARALLEL_EVENTS=1 DAZEDTL_PARALLEL_EVENTS_MIN_UNITS=1000 ./START.sh
+```
+
+`DAZEDTL_PARALLEL_EVENTS` is off by default and always stays sequential for estimates, speaker parsing, preflight counting, and Batch phases.
+
 ## Syncing with upstream DazedTL
 
 ```bash

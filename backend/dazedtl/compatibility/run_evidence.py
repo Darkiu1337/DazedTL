@@ -25,7 +25,7 @@ LAYER = "evidence"
 def connected(path):
     """A connection of its own to the evidence ledger at *path*, for one
     transaction committed as the block ends."""
-    connection = sqlite3.connect(path, timeout=10)
+    connection = sqlite3.connect(path, timeout=30)
     try:
         with connection:
             yield connection

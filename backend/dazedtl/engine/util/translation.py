@@ -5445,11 +5445,34 @@ def _check_message_content(messages):
             )
 
 
+@contextmanager
+def gateway_session_scope(session=None):
+    """Assign a thread-local gateway session header for parallel workers sharing
+    one process so each worker keeps its own warm prompt cache."""
+    previous = getattr(_thread_local, "gateway_session", None)
+    _thread_local.gateway_session = session or gateway_session()
+    try:
+        yield _thread_local.gateway_session
+    finally:
+        if previous is None:
+            try:
+                delattr(_thread_local, "gateway_session")
+            except AttributeError:
+                pass
+        else:
+            _thread_local.gateway_session = previous
+
+
 @extensions.point
 def sendChatCompletion(params):
     """Send an OpenAI-compatible chat request through the module client. A
     host may layer a request format of its own over it, such as one that
     sends a request's lines one call at a time."""
+    session = getattr(_thread_local, "gateway_session", None)
+    if session:
+        headers = gateway_headers(os.getenv("api", "").strip(), session)
+        if headers:
+            return openai.chat.completions.create(**params, extra_headers=headers)
     return openai.chat.completions.create(**params)
 
 
@@ -5520,7 +5543,7 @@ def translateText(system, user, history, penalty, formatType, model, numLines=No
         ant_client = anthropic_client(
             openai.api_key,
             _live_api,
-            session=GATEWAY_SESSION,
+            session=getattr(_thread_local, "gateway_session", None) or GATEWAY_SESSION,
             max_retries=sdk_retries(anthropic),
         )
         try:

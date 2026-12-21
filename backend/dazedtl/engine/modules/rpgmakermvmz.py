@@ -27,6 +27,7 @@ from util.translation import (
     batch_collect_file_stats,
     begin_file_cost_tracking,
     calculateCost,
+    gateway_session_scope,
     getPricingConfig,
     get_var_translation,
     last_translation_had_mismatch,
@@ -686,6 +687,10 @@ def saveProgress(data, filename, *, force=False):
         # Also skip progress saves during speaker-parse mode
         if ESTIMATE or SPEAKER_PARSE_MODE or _batch_collecting():
             return False
+
+        parallel_save = getattr(THREAD_CTX, "parallel_save", None)
+        if parallel_save is not None and not force:
+            return parallel_save(data, filename)
 
         now = time.monotonic()
         last_save = getattr(THREAD_CTX, "last_progress_save_at", None)
@@ -2351,38 +2356,69 @@ def parseMap(data, filename):
         totalTokens[0] += lbTokens[0]
         totalTokens[1] += lbTokens[1]
 
-        with _packed_pages() as packer:
-            failed = _parse_event_pages(
-                data,
-                filename,
-                pbar,
-                packer,
-                totalTokens,
-                _map_pages(events, totalTokens),
+        workers = _parallel_event_workers(totalLines)
+        if workers <= 1:
+            with _packed_pages() as packer:
+                failed = _parse_event_pages(
+                    data,
+                    filename,
+                    pbar,
+                    packer,
+                    totalTokens,
+                    _map_pages(events, totalTokens),
+                )
+                if failed:
+                    return failed
+            return [data, totalTokens, None]
+
+        event_groups = [
+            (
+                event,
+                [
+                    (page, f"event {event.get('id')}, page {number}")
+                    for number, page in enumerate(event["pages"], 1)
+                    if page is not None
+                ],
             )
-            if failed:
-                return failed
+            for event in events
+            if event is not None
+        ]
+        failed = _run_event_groups(
+            data,
+            filename,
+            pbar,
+            totalTokens,
+            event_groups,
+            workers,
+        )
+        if failed:
+            return failed
     return [data, totalTokens, None]
+
+
+def _translate_event_notes(event, totalTokens):
+    """Translate an event's scoped note tags sequentially for that event."""
+    # Each tag reads the note as the tags before it left it. Older
+    # runs send each label again, finished or not.
+    for tag in rpgmaker_scope.NOTE_TAGS:
+        match = tag.search(rpgmaker_scope.note(event))
+        if match and (
+            not SOURCE_TEXT
+            or _text_needs_translation(
+                match[1],
+                rpgmaker_scope.tag_source(event, tag, _original_of(event)),
+            )
+        ):
+            tok = translateNoteOmitSpace(event, match)
+            totalTokens[0] += tok[0]
+            totalTokens[1] += tok[1]
 
 
 def _map_pages(events, totalTokens):
     """A map's event pages with their labels, after each event's notes."""
     for event in events:
         if event is not None:
-            # Each tag reads the note as the tags before it left it. Older
-            # runs send each label again, finished or not.
-            for tag in rpgmaker_scope.NOTE_TAGS:
-                match = tag.search(rpgmaker_scope.note(event))
-                if match and (
-                    not SOURCE_TEXT
-                    or _text_needs_translation(
-                        match[1],
-                        rpgmaker_scope.tag_source(event, tag, _original_of(event)),
-                    )
-                ):
-                    tok = translateNoteOmitSpace(event, match)
-                    totalTokens[0] += tok[0]
-                    totalTokens[1] += tok[1]
+            _translate_event_notes(event, totalTokens)
 
             for number, page in enumerate(event["pages"], 1):
                 if page is not None:
@@ -2565,6 +2601,231 @@ def translateLBNames(events):
     return totalTokens
 
 
+PARALLEL_EVENTS_ENV = "DAZEDTL_PARALLEL_EVENTS"
+PARALLEL_EVENTS_MIN_UNITS_ENV = "DAZEDTL_PARALLEL_EVENTS_MIN_UNITS"
+DEFAULT_PARALLEL_EVENTS_MIN_UNITS = 1000
+_COMMON_EVENT_CHUNK_UNITS = 150
+_COMMON_EVENT_CODES = frozenset(
+    (401, 405, 102, 122, 408, 355, 655, 356, 357, 320, 324, 325, 111, 108, 657)
+)
+
+
+def _parallel_events_enabled() -> bool:
+    """Opt-in flag for parallelizing independent events within large files."""
+    return os.getenv(PARALLEL_EVENTS_ENV, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _parallel_events_min_units() -> int:
+    """Minimum translatable command count before a file splits across workers."""
+    raw = os.getenv(PARALLEL_EVENTS_MIN_UNITS_ENV, "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_PARALLEL_EVENTS_MIN_UNITS
+
+
+def _parallel_event_workers(total_units: int) -> int:
+    """Concurrent worker threads for independent events in large Live files.
+
+    Disabled unless ``DAZEDTL_PARALLEL_EVENTS`` is truthy and ``total_units``
+    meets ``DAZEDTL_PARALLEL_EVENTS_MIN_UNITS`` (default 1000). Always 1 for
+    estimates, speaker parsing, preflight counting, and Batch phases so those
+    paths remain strictly sequential and deterministic.
+    """
+    if (
+        not _parallel_events_enabled()
+        or ESTIMATE
+        or SPEAKER_PARSE_MODE
+        or PREFLIGHT_COUNT_MODE
+        or _batch_phase()
+        or total_units < _parallel_events_min_units()
+    ):
+        return 1
+    try:
+        return max(1, int(os.getenv("fileThreads", "1")))
+    except ValueError:
+        return 1
+
+
+def _event_unit_count(page) -> int:
+    count = 0
+    if page is not None and "list" in page:
+        for cmd in page.get("list", []):
+            if cmd and cmd.get("code") in _COMMON_EVENT_CODES:
+                count += 1
+    return count
+
+
+def _chunk_event_groups(groups, target_units=_COMMON_EVENT_CHUNK_UNITS):
+    """Group contiguous ``(event_or_none, pages)`` entries into balanced chunks
+    without ever splitting an event across chunks."""
+    chunks = []
+    current = []
+    current_units = 0
+    for group in groups:
+        _event, group_pages = group
+        units = sum(_event_unit_count(page) for page, _label in group_pages)
+        if current and current_units > 0 and current_units + units > target_units:
+            chunks.append(current)
+            current = []
+            current_units = 0
+        current.append(group)
+        current_units += units
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _run_event_groups(data, filename, pbar, totalTokens, groups, workers):
+    """Translate independent event groups concurrently using contiguous chunks.
+
+    Each worker gets its own gateway session header, its own page packer, and
+    sets ``THREAD_CTX.filename``. Periodic progress saves are throttled under
+    one non-blocking lock. Returns ``None`` or the first ``[data, tokens, err]``.
+    """
+    chunks = _chunk_event_groups(groups)
+    if workers <= 1 or len(chunks) <= 1:
+        with _packed_pages() as packer:
+            for event, group_pages in groups:
+                if event is not None:
+                    try:
+                        _translate_event_notes(event, totalTokens)
+                    except Exception as e:
+                        traceback.print_exc()
+                        return [data, totalTokens, e]
+                failed = _parse_event_pages(
+                    data, filename, pbar, packer, totalTokens, group_pages
+                )
+                if failed:
+                    return failed
+        return None
+
+    from collections import deque
+
+    pending = deque(chunks)
+    queue_lock = threading.Lock()
+    state_lock = threading.Lock()
+    save_lock = threading.Lock()
+    last_save_at = [None]
+    stop_event = threading.Event()
+    first_failure = [None]
+
+    def save_parallel(current_data, target_filename):
+        if not save_lock.acquire(blocking=False):
+            return False
+        try:
+            now = time.monotonic()
+            if (
+                last_save_at[0] is not None
+                and now - last_save_at[0] < PROGRESS_SAVE_INTERVAL_SECONDS
+            ):
+                return False
+            try:
+                write_output(
+                    target_filename,
+                    json.dumps(current_data, ensure_ascii=False, indent=4),
+                    newline="\n",
+                )
+                last_save_at[0] = now
+                return True
+            except RuntimeError:
+                # Another worker resized a dict/list while snapshotting;
+                # validated items are already durable in the run ledger.
+                return False
+            except Exception:
+                traceback.print_exc()
+                return False
+        finally:
+            save_lock.release()
+
+    def run_worker():
+        prev_filename = getattr(THREAD_CTX, "filename", None)
+        prev_parallel_save = getattr(THREAD_CTX, "parallel_save", None)
+        THREAD_CTX.filename = filename
+        THREAD_CTX.last_progress_save_at = None
+        THREAD_CTX.parallel_save = save_parallel
+        try:
+            with gateway_session_scope(), _packed_pages() as packer:
+                while not stop_event.is_set():
+                    with queue_lock:
+                        if not pending:
+                            return
+                        chunk = pending.popleft()
+                    chunk_tokens = [0, 0]
+                    failed = None
+                    for event, group_pages in chunk:
+                        if stop_event.is_set():
+                            break
+                        if event is not None:
+                            try:
+                                _translate_event_notes(event, chunk_tokens)
+                            except Exception as e:
+                                traceback.print_exc()
+                                failed = [data, chunk_tokens, e]
+                                break
+                        if group_pages:
+                            failed = _parse_event_pages(
+                                data,
+                                filename,
+                                pbar,
+                                packer,
+                                chunk_tokens,
+                                group_pages,
+                            )
+                            if failed:
+                                break
+                    with state_lock:
+                        totalTokens[0] += chunk_tokens[0]
+                        totalTokens[1] += chunk_tokens[1]
+                        if failed and first_failure[0] is None:
+                            first_failure[0] = [
+                                data,
+                                list(totalTokens),
+                                failed[2],
+                            ]
+                            stop_event.set()
+                    if failed:
+                        return
+        finally:
+            if prev_filename is None:
+                try:
+                    delattr(THREAD_CTX, "filename")
+                except AttributeError:
+                    pass
+            else:
+                THREAD_CTX.filename = prev_filename
+            if prev_parallel_save is None:
+                try:
+                    delattr(THREAD_CTX, "parallel_save")
+                except AttributeError:
+                    pass
+            else:
+                THREAD_CTX.parallel_save = prev_parallel_save
+
+    threads = [
+        threading.Thread(
+            target=run_worker,
+            name=f"events-{idx + 1}",
+            daemon=True,
+        )
+        for idx in range(min(workers, len(chunks)))
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if first_failure[0] is not None:
+        return [data, totalTokens, first_failure[0][2]]
+    return None
+
+
 def parseCommonEvents(data, filename):
     totalTokens = [0, 0]
     global LOCK
@@ -2592,7 +2853,7 @@ def parseCommonEvents(data, filename):
                     for cmd in page.get("list", []):
                         if cmd and "code" in cmd:
                             code = cmd["code"]
-                            if code in [401, 405, 102, 122, 408, 355, 655, 356, 357, 320, 324, 325, 111, 108, 657]:
+                            if code in _COMMON_EVENT_CODES:
                                 count += 1
             return count if count > 0 else 1
         except Exception:
@@ -2608,25 +2869,42 @@ def parseCommonEvents(data, filename):
                     totalLines += len(page.get("list", []))
                 except Exception:
                     pass
+    pages = [
+        (page, f"common event {page.get('id')}")
+        for page in data
+        if page is not None
+    ]
+    workers = _parallel_event_workers(totalLines)
+
     global PBAR
 
     with tqdm(total=totalLines, bar_format=BAR_FORMAT, position=POSITION, leave=LEAVE, desc=filename) as pbar:
         PBAR = pbar
-        with _packed_pages() as packer:
-            failed = _parse_event_pages(
-                data,
-                filename,
-                pbar,
-                packer,
-                totalTokens,
-                (
-                    (page, f"common event {page.get('id')}")
-                    for page in data
-                    if page is not None
-                ),
-            )
-            if failed:
-                return failed
+        if workers <= 1:
+            with _packed_pages() as packer:
+                failed = _parse_event_pages(
+                    data,
+                    filename,
+                    pbar,
+                    packer,
+                    totalTokens,
+                    pages,
+                )
+                if failed:
+                    return failed
+            return [data, totalTokens, None]
+
+        groups = [(None, [item]) for item in pages]
+        failed = _run_event_groups(
+            data,
+            filename,
+            pbar,
+            totalTokens,
+            groups,
+            workers,
+        )
+        if failed:
+            return failed
     return [data, totalTokens, None]
 
 
